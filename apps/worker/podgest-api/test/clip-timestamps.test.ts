@@ -3,8 +3,23 @@ import {
   alignClipMarkers,
   buildTranscriptExcerpt,
   findClipTimestamps,
+  shouldPairClipsByStory,
   type TranscriptSegment,
 } from "../src/clip-timestamps";
+
+describe("shouldPairClipsByStory", () => {
+  it("uses story pairing when markers are non-sequential story ids", () => {
+    expect(shouldPairClipsByStory([3, 1, 2], [1, 2, 3])).toBe(true);
+  });
+
+  it("uses order pairing when markers are 1..k but clips carry other story ids", () => {
+    expect(shouldPairClipsByStory([1, 2, 3], [8, 9, 4])).toBe(false);
+  });
+
+  it("uses story pairing when markers and clips are the same 1..k set", () => {
+    expect(shouldPairClipsByStory([1, 2, 3], [1, 2, 3])).toBe(true);
+  });
+});
 
 describe("alignClipMarkers", () => {
   const clip = (episode: string) => ({ episode_id: episode, audio_url: `https://a/${episode}.mp3`, start_seconds: 1, end_seconds: 30 });
@@ -22,6 +37,20 @@ describe("alignClipMarkers", () => {
       [2, "gta"],
       [3, "crypto"],
     ]);
+  });
+
+  it("does not treat ordinal [CLIP:1] as story 1 when clips carry real story ids", () => {
+    // Live failure mode: host leads into cryptography, marker says [CLIP:1],
+    // clips array entry 0 is story 8 (The Daily). Story pairing would play
+    // whatever was labeled story 1 (octopus).
+    const script =
+      "Volz on secrecy: [CLIP:1] AI execs: [CLIP:2] Gaza filmmakers: [CLIP:3]";
+    const out = alignClipMarkers(script, [
+      { storyIndex: 8, quote: "encryption quote", resolved: clip("daily") },
+      { storyIndex: 9, quote: "ai quote", resolved: clip("tyler") },
+      { storyIndex: 10, quote: "gaza quote", resolved: clip("freshair") },
+    ]);
+    expect(out.clips.map((c) => c.episode_id)).toEqual(["daily", "tyler", "freshair"]);
   });
 
   it("narrates an unmatched quote instead of shifting later clips onto other shows", () => {

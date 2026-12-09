@@ -130,36 +130,93 @@ export interface ClipCandidate<T> {
 }
 
 /**
- * The model writes [CLIP:N] with N = story number, and the audio builder plays
- * clips by marker number. Pair each marker with a resolved clip for that same
- * story, in script order, and renumber the markers 1..k so marker k can only
- * play clip k. A marker with no resolved clip becomes the narrated quote, or
- * disappears when the model never supplied one.
+ * Decide whether [CLIP:N] numbers are real story ids or just 1..k ordinals.
+ *
+ * The model is told N = story number, but it often writes [CLIP:1], [CLIP:2]…
+ * in appearance order while putting the real story ids only in the clips
+ * array. Pairing those ordinals to story 1 / story 2 audio is what made
+ * cutaways play the wrong show (e.g. octopus audio under a cryptography
+ * lead-in). Use story pairing only when the marker set matches the clip
+ * story set; otherwise consume clips in array order.
+ */
+export function shouldPairClipsByStory(
+  markerNums: number[],
+  storyIndexes: number[]
+): boolean {
+  if (markerNums.length === 0 || storyIndexes.length === 0) return false;
+  const stories = new Set(storyIndexes);
+  if (!markerNums.every((n) => stories.has(n))) return false;
+  const sequential = markerNums.every((n, i) => n === i + 1);
+  if (!sequential) return true;
+  const sortedMarkers = [...markerNums].sort((a, b) => a - b);
+  const sortedStories = [...storyIndexes].sort((a, b) => a - b);
+  return sortedMarkers.join(",") === sortedStories.join(",");
+}
+
+function takeCandidate<T>(
+  candidate: ClipCandidate<T>,
+  clips: Array<T & { marker_index: number; quote: string }>
+): string {
+  if (candidate.resolved) {
+    const marker = clips.length + 1;
+    clips.push({
+      ...candidate.resolved,
+      marker_index: marker,
+      quote: candidate.quote,
+    });
+    return `[CLIP:${marker}]`;
+  }
+  return candidate.quote.trim() ? ` "${candidate.quote.trim()}" ` : " ";
+}
+
+/**
+ * Pin each script cutaway to the right resolved clip, then renumber markers
+ * 1..k so the audio builder can only play clip k at [CLIP:k].
+ *
+ * Unresolved clips become narrated quotes (or drop) so they never shift a
+ * later cutaway onto another show's audio.
  */
 export function alignClipMarkers<T>(
   script: string,
   candidates: ClipCandidate<T>[]
 ): { script: string; clips: Array<T & { marker_index: number; quote: string }> } {
+  const markerNums = [...script.matchAll(/\[CLIP:(\d+)\]/g)].map((m) => Number(m[1]));
+  const pairByStory = shouldPairClipsByStory(
+    markerNums,
+    candidates.map((c) => c.storyIndex)
+  );
   const used = new Set<number>();
   const clips: Array<T & { marker_index: number; quote: string }> = [];
+  let orderIdx = 0;
+
   const rewritten = script.replace(/\[CLIP:(\d+)\]/g, (_match, raw: string) => {
     const story = Number(raw);
-    let fallback: ClipCandidate<T> | null = null;
-    for (let i = 0; i < candidates.length; i++) {
-      const candidate = candidates[i];
-      if (used.has(i) || candidate.storyIndex !== story) continue;
-      if (candidate.resolved) {
-        used.add(i);
-        const marker = clips.length + 1;
-        clips.push({ ...candidate.resolved, marker_index: marker, quote: candidate.quote });
-        return `[CLIP:${marker}]`;
+
+    if (pairByStory) {
+      let fallback: ClipCandidate<T> | null = null;
+      for (let i = 0; i < candidates.length; i++) {
+        const candidate = candidates[i];
+        if (used.has(i) || candidate.storyIndex !== story) continue;
+        if (candidate.resolved) {
+          used.add(i);
+          return takeCandidate(candidate, clips);
+        }
+        if (!fallback) {
+          fallback = candidate;
+          used.add(i);
+        }
       }
-      if (!fallback) {
-        fallback = candidate;
-        used.add(i);
-      }
+      return fallback ? takeCandidate(fallback, clips) : " ";
     }
-    return fallback ? ` "${fallback.quote.trim()}" ` : " ";
+
+    // Ordinal markers: k-th cutaway plays the k-th clips[] entry (by episode_id).
+    while (orderIdx < candidates.length) {
+      const i = orderIdx++;
+      if (used.has(i)) continue;
+      used.add(i);
+      return takeCandidate(candidates[i], clips);
+    }
+    return " ";
   });
   return { script: rewritten.replace(/[ \t]{2,}/g, " "), clips };
 }
