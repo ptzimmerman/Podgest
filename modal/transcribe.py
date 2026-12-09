@@ -67,7 +67,9 @@ class Transcriber:
         print("✅ Whisper model loaded")
 
     def _preprocess_audio(self, input_path: str, output_path: str) -> str:
-        """Preprocess audio: mono, 16kHz, remove silence."""
+        """Resample to mono 16kHz. Do not strip leading silence: clip timestamps
+        are applied to the original enclosure, so the clock Whisper sees has to
+        match that file."""
         import subprocess
         try:
             cmd = [
@@ -75,7 +77,6 @@ class Transcriber:
                 "-ac", "1",  # mono
                 "-ar", "16000",  # 16kHz
                 "-vn",  # no video
-                "-af", "silenceremove=start_periods=1:start_duration=0.5:start_threshold=-40dB",
                 output_path
             ]
             subprocess.run(cmd, check=True, capture_output=True)
@@ -895,11 +896,16 @@ def tts_with_clips_web(request: dict) -> dict:
                     clip_path = tempfile.mktemp(suffix=".mp3")
                     temp_files.append(clip_path)
 
+                    # Fast seek to just before the cut, then a decoded seek so the
+                    # clip starts on the quoted words instead of the previous mp3 frame.
+                    preroll = min(float(start_s), 10.0)
+                    fine = float(start_s) - preroll
                     subprocess.run([
                         "ffmpeg", "-y",
-                        "-ss", str(start_s),
-                        "-t", str(duration),
+                        "-ss", str(preroll),
                         "-i", dl_path,
+                        "-ss", str(fine),
+                        "-t", str(duration),
                         "-af", "loudnorm=I=-16:TP=-1.5:LRA=11,afade=t=in:d=0.3,afade=t=out:st=" + str(max(0, duration-0.5)) + ":d=0.5",
                         "-ar", "24000",
                         "-ac", "1",
