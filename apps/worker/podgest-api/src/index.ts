@@ -4799,13 +4799,14 @@ CRITICAL: The script MUST be approximately ${targetWordCount} words long (${maxM
 This is a hard requirement - expand on stories with detail and analysis to hit this target.
 
 AUDIO CLIPS: You have access to the original podcast audio. When you reference a particularly compelling quote or moment, 
-you can insert a clip marker: [CLIP:episode_index] where episode_index is the Story number (1-based).
+you can insert a clip marker: [CLIP:StoryNumber] where StoryNumber is the "Story N" id from the story list below (1-based).
 The clip will be automatically extracted and spliced into the audio at that point.
 
 CLIP GUIDELINES:
 - Include 3-4 clips per digest (aim for at least 3)
+- N in [CLIP:N] is the Story number, NEVER a 1..k ordinal of how many clips you have used. If you are quoting Story 8, write it [CLIP:8] even if it is your first cutaway
 - Every [CLIP:N] marker in the script needs exactly one entry in the "clips" array with episode_index N, quoted from Story N's transcript. Never put a marker in the script without its clips entry
-- Place the [CLIP:N] marker AFTER your lead-in to the quote (e.g., "Here's how they put it: [CLIP:2]")
+- Place the [CLIP:N] marker AFTER your lead-in to the quote (e.g., "Here's how they put it: [CLIP:8]")
 - Only clip moments that are genuinely compelling: a strong quote, a surprising stat, an emotional moment
 - Each clip plays about 20-45 seconds of the original audio, starting at the quote and continuing long enough to hear the point
 - In the "clips" array, copy a VERBATIM run of 25-70 words from a single timestamped transcript window. Do NOT paraphrase, do NOT stitch lines from different parts of the episode, and do NOT quote the summary. The words have to appear in that order in the transcript or the clip is dropped
