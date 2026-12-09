@@ -67,7 +67,9 @@ class Transcriber:
         print("✅ Whisper model loaded")
 
     def _preprocess_audio(self, input_path: str, output_path: str) -> str:
-        """Preprocess audio: mono, 16kHz, remove silence."""
+        """Resample to mono 16kHz. Do not strip leading silence: clip timestamps
+        are applied to the original enclosure, so the clock Whisper sees has to
+        match that file."""
         import subprocess
         try:
             cmd = [
@@ -75,7 +77,6 @@ class Transcriber:
                 "-ac", "1",  # mono
                 "-ar", "16000",  # 16kHz
                 "-vn",  # no video
-                "-af", "silenceremove=start_periods=1:start_duration=0.5:start_threshold=-40dB",
                 output_path
             ]
             subprocess.run(cmd, check=True, capture_output=True)
@@ -818,9 +819,15 @@ def tts_with_clips_web(request: dict) -> dict:
         # Split script on [CLIP:N] markers into segments
         # Pattern: [CLIP:1], [CLIP:2], etc.
         parts = re.split(r'\[CLIP:\d+\]', script)
-        clip_positions = [m.start() for m in re.finditer(r'\[CLIP:\d+\]', script)]
+        marker_numbers = [int(n) for n in re.findall(r'\[CLIP:(\d+)\]', script)]
+        # Marker N plays the clip whose marker_index is N. Handing clips out by
+        # list position let one unresolved clip shift every later cutaway onto
+        # a different show.
+        clips_by_marker = {
+            int(c["marker_index"]): c for c in clips if c.get("marker_index") is not None
+        }
         
-        print(f"📦 Script split into {len(parts)} text segments with {len(clip_positions)} clip insertion points")
+        print(f"📦 Script split into {len(parts)} text segments with {len(marker_numbers)} clip insertion points")
         
         # Generate TTS for each text segment
         MAX_CHUNK_SIZE = 4000
@@ -865,8 +872,12 @@ def tts_with_clips_web(request: dict) -> dict:
                         temp_files.append(f.name)
             
             # After this text segment, insert the corresponding clip (if one exists)
-            if seg_idx < len(clips):
-                clip = clips[seg_idx]
+            clip = None
+            if seg_idx < len(marker_numbers):
+                clip = clips_by_marker.get(marker_numbers[seg_idx])
+                if clip is None:
+                    print(f"⚠️ No clip for marker [CLIP:{marker_numbers[seg_idx]}]; skipping cutaway")
+            if clip is not None:
                 clip_url = clip["audio_url"]
                 start_s = clip["start_seconds"]
                 end_s = clip["end_seconds"]
@@ -895,12 +906,24 @@ def tts_with_clips_web(request: dict) -> dict:
                     clip_path = tempfile.mktemp(suffix=".mp3")
                     temp_files.append(clip_path)
 
+                    # Fast seek to just before the cut, then trim by sample.
+                    # An output -ss of the remaining offset produced a full-length
+                    # silent file (loudnorm filled the gap), which is what played
+                    # in the digest.
+                    lead = 10.0
+                    preroll = max(0.0, float(start_s) - lead)
+                    fine = float(start_s) - preroll
                     subprocess.run([
                         "ffmpeg", "-y",
-                        "-ss", str(start_s),
-                        "-t", str(duration),
+                        "-ss", f"{preroll:.3f}",
                         "-i", dl_path,
-                        "-af", "loudnorm=I=-16:TP=-1.5:LRA=11,afade=t=in:d=0.3,afade=t=out:st=" + str(max(0, duration-0.5)) + ":d=0.5",
+                        "-t", f"{fine + float(duration) + 1:.3f}",
+                        "-af", (
+                            f"atrim=start={fine:.3f}:duration={float(duration):.3f},"
+                            "asetpts=PTS-STARTPTS,"
+                            "loudnorm=I=-16:TP=-1.5:LRA=11,"
+                            f"afade=t=in:d=0.3,afade=t=out:st={max(0.0, float(duration) - 0.5):.3f}:d=0.5"
+                        ),
                         "-ar", "24000",
                         "-ac", "1",
                         "-b:a", "128k",

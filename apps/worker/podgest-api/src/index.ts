@@ -20,6 +20,13 @@ import {
   processSpecialEpisodeUser,
   type SpecialQueueMessage,
 } from './special-episode';
+import {
+  alignClipMarkers,
+  buildTranscriptExcerpt,
+  findClipTimestamps,
+  type ClipCandidate,
+  type TranscriptSegment,
+} from './clip-timestamps';
 
 export interface Env {
   ANTHROPIC_API_KEY: string;
@@ -4004,6 +4011,8 @@ interface DigestScript {
 
 interface ClipMarker {
   episode_id: string;
+  /** 1-based story number, the N in the script's [CLIP:N]. */
+  story_index: number;
   quote: string;  // The text to find in transcript for timestamp lookup
   context: string;  // Brief description of why this clip is interesting
 }
@@ -4021,107 +4030,6 @@ interface ResolvedClip {
   marker_index: number;
 }
 
-interface TranscriptSegment {
-  start: number;
-  end: number;
-  text: string;
-}
-
-function findClipTimestamps(
-  quote: string,
-  segments: TranscriptSegment[]
-): { start: number; end: number } | null {
-  if (!segments.length) return null;
-
-  const normalizedQuote = quote.toLowerCase().replace(/[^\w\s]/g, "").trim();
-  const quoteWords = normalizedQuote.split(/\s+/);
-  if (quoteWords.length < 4) return null;
-
-  // Build word-level index: each word maps to its segment
-  const wordEntries: Array<{ word: string; segIdx: number }> = [];
-  for (let i = 0; i < segments.length; i++) {
-    const segWords = segments[i].text.toLowerCase().replace(/[^\w\s]/g, "").trim().split(/\s+/).filter(w => w);
-    for (const w of segWords) {
-      wordEntries.push({ word: w, segIdx: i });
-    }
-  }
-
-  if (wordEntries.length === 0) return null;
-
-  // Collect all matches above threshold, then pick the best one (preferring non-intro)
-  const INTRO_THRESHOLD_SECS = 90;
-  const matches: Array<{ score: number; startWordIdx: number; endWordIdx: number }> = [];
-
-  const step = Math.max(1, Math.floor(wordEntries.length / 500));
-  for (let startPos = 0; startPos < wordEntries.length; startPos += step) {
-    let matched = 0;
-    let quotePtr = 0;
-    let lastMatchPos = startPos;
-
-    for (let pos = startPos; pos < Math.min(startPos + quoteWords.length * 3, wordEntries.length); pos++) {
-      if (quotePtr >= quoteWords.length) break;
-      if (wordEntries[pos].word === quoteWords[quotePtr]) {
-        matched++;
-        quotePtr++;
-        lastMatchPos = pos;
-      }
-    }
-
-    const score = matched / quoteWords.length;
-    if (score >= 0.7) {
-      matches.push({ score, startWordIdx: startPos, endWordIdx: lastMatchPos });
-    }
-  }
-
-  // Refine: for each match found with step > 1, search nearby positions
-  if (step > 1) {
-    const toRefine = [...matches];
-    for (const m of toRefine) {
-      const refineStart = Math.max(0, m.startWordIdx - step);
-      const refineEnd = Math.min(wordEntries.length, m.startWordIdx + step);
-      for (let startPos = refineStart; startPos < refineEnd; startPos++) {
-        let matched = 0;
-        let quotePtr = 0;
-        let lastMatchPos = startPos;
-
-        for (let pos = startPos; pos < Math.min(startPos + quoteWords.length * 3, wordEntries.length); pos++) {
-          if (quotePtr >= quoteWords.length) break;
-          if (wordEntries[pos].word === quoteWords[quotePtr]) {
-            matched++;
-            quotePtr++;
-            lastMatchPos = pos;
-          }
-        }
-
-        const score = matched / quoteWords.length;
-        if (score >= 0.7) {
-          matches.push({ score, startWordIdx: startPos, endWordIdx: lastMatchPos });
-        }
-      }
-    }
-  }
-
-  if (matches.length === 0) return null;
-
-  // Prefer matches NOT in the intro (first 90 seconds), then by score
-  const best = matches.sort((a, b) => {
-    const aTime = segments[wordEntries[a.startWordIdx].segIdx].start;
-    const bTime = segments[wordEntries[b.startWordIdx].segIdx].start;
-    const aIsIntro = aTime < INTRO_THRESHOLD_SECS ? 1 : 0;
-    const bIsIntro = bTime < INTRO_THRESHOLD_SECS ? 1 : 0;
-    if (aIsIntro !== bIsIntro) return aIsIntro - bIsIntro;
-    return b.score - a.score;
-  })[0];
-
-  const startSegIdx = wordEntries[best.startWordIdx].segIdx;
-  const endSegIdx = wordEntries[best.endWordIdx].segIdx;
-
-  const start = Math.max(0, segments[startSegIdx].start - 0.5);
-  const end = Math.min(segments[endSegIdx].end + 1.0, start + 25);
-
-  console.log(`[findClipTimestamps] score=${best.score.toFixed(3)}, time=${start.toFixed(1)}s-${end.toFixed(1)}s, matches_found=${matches.length}`);
-  return { start, end };
-}
 
 // Check which users need digests generated based on their timezone and digest_time
 async function handleScheduledDigest(env: Env): Promise<Response> {
@@ -4494,7 +4402,7 @@ async function handleGenerateDigest(request: Request, env: Env, ctx: ExecutionCo
         topics: topics?.topics || [],
         themes: topics?.themes || [],
         key_points: topics?.key_points || [],
-        transcript_excerpt: transcript?.text?.substring(0, 4000) || "",
+        transcript_excerpt: buildTranscriptExcerpt(transcript),
       };
     });
     
@@ -4505,34 +4413,39 @@ async function handleGenerateDigest(request: Request, env: Env, ctx: ExecutionCo
     
     console.log(`[Digest] Script generated: ${script.word_count} words, ${script.clips.length} clips requested`);
 
-    // 6. Resolve clip markers to actual timestamps using transcript segments
-    const resolvedClips: ResolvedClip[] = [];
+    // 6. Resolve each requested clip, then pin every [CLIP:N] marker to a clip
+    // from that same story so a cutaway cannot play another show's audio.
+    const candidates: ClipCandidate<Omit<ResolvedClip, "marker_index" | "quote">>[] = [];
     for (let clipIdx = 0; clipIdx < script.clips.length; clipIdx++) {
       const clip = script.clips[clipIdx];
       const transcript = episodeTranscripts.get(clip.episode_id);
       const episode = episodes.find(ep => ep.id === clip.episode_id);
       
-      console.log(`[Clip ${clipIdx + 1}] episode_id=${clip.episode_id}, has_segments=${!!transcript?.segments}, segment_count=${transcript?.segments?.length || 0}, has_audio=${!!episode?.audio_url}`);
+      console.log(`[Clip ${clipIdx + 1}] story=${clip.story_index} episode_id=${clip.episode_id}, has_segments=${!!transcript?.segments}, segment_count=${transcript?.segments?.length || 0}, has_audio=${!!episode?.audio_url}`);
       console.log(`[Clip ${clipIdx + 1}] quote: "${clip.quote.substring(0, 80)}..."`);
       
-      if (!transcript?.segments || !episode?.audio_url) continue;
-
-      const resolved = findClipTimestamps(clip.quote, transcript.segments);
+      const resolved =
+        transcript?.segments && episode?.audio_url
+          ? findClipTimestamps(clip.quote, transcript.segments)
+          : null;
       console.log(`[Clip ${clipIdx + 1}] match result: ${resolved ? `${resolved.start.toFixed(1)}s-${resolved.end.toFixed(1)}s` : 'NO MATCH'}`);
-      
-      if (resolved) {
-        resolvedClips.push({
-          episode_id: clip.episode_id,
-          audio_url: episode.audio_url,
-          start_seconds: resolved.start,
-          end_seconds: resolved.end,
-          quote: clip.quote,
-          marker_index: clipIdx + 1,
-        });
-      }
+      candidates.push({
+        storyIndex: clip.story_index,
+        quote: clip.quote,
+        resolved: resolved && episode?.audio_url
+          ? {
+              episode_id: clip.episode_id,
+              audio_url: episode.audio_url,
+              start_seconds: resolved.start,
+              end_seconds: resolved.end,
+            }
+          : null,
+      });
     }
-    resolvedClips.sort((a, b) => a.marker_index - b.marker_index);
-    console.log(`[Digest] Resolved ${resolvedClips.length}/${script.clips.length} clips to timestamps`);
+    const aligned = alignClipMarkers(script.script, candidates);
+    script.script = aligned.script;
+    const resolvedClips: ResolvedClip[] = aligned.clips;
+    console.log(`[Digest] Pinned ${resolvedClips.length}/${script.clips.length} clips to script markers`);
     
     // 5. Save pending digest record first (so we can update it when TTS completes)
     const digestId = crypto.randomUUID();
@@ -4891,10 +4804,11 @@ The clip will be automatically extracted and spliced into the audio at that poin
 
 CLIP GUIDELINES:
 - Include 3-4 clips per digest (aim for at least 3)
+- Every [CLIP:N] marker in the script needs exactly one entry in the "clips" array with episode_index N, quoted from Story N's transcript. Never put a marker in the script without its clips entry
 - Place the [CLIP:N] marker AFTER your lead-in to the quote (e.g., "Here's how they put it: [CLIP:2]")
 - Only clip moments that are genuinely compelling: a strong quote, a surprising stat, an emotional moment
-- Each clip will be 5-15 seconds of the original audio
-- In the "clips" array of your response, provide the EXACT VERBATIM quote text from the transcript excerpt — do NOT paraphrase or shorten it, copy it word-for-word so it can be matched precisely
+- Each clip plays about 20-45 seconds of the original audio, starting at the quote and continuing long enough to hear the point
+- In the "clips" array, copy a VERBATIM run of 25-70 words from a single timestamped transcript window. Do NOT paraphrase, do NOT stitch lines from different parts of the episode, and do NOT quote the summary. The words have to appear in that order in the transcript or the clip is dropped
 
 STRUCTURE YOUR SCRIPT EXACTLY LIKE THIS:
 
@@ -4941,7 +4855,7 @@ Return a JSON object with this structure:
 }
 
 IMPORTANT: Return ONLY the JSON object, no markdown formatting.
-The "quote" field in clips should be a verbatim excerpt from the transcript (15-40 words) that you want to play as audio.`;
+The "quote" field in clips should be a verbatim 25-70 word run from one timestamped transcript window. The audio clip will start at those words and play the following stretch of the episode, up to about 45 seconds.`;
 
   const episodeContext = episodes.map((ep, i) => 
     `Story ${i + 1} (id: ${ep.id}): "${ep.title}"
@@ -4949,7 +4863,7 @@ Source Podcast: ${ep.podcast_name}
 Summary: ${ep.summary}
 Key Points: ${ep.key_points.join("; ")}
 Topics: ${ep.topics.join(", ")}
-Transcript Excerpt: ${ep.transcript_excerpt.substring(0, 3000)}`
+Transcript Excerpt (timestamped windows from the start, middle, and later in the episode — quote from one window only): ${ep.transcript_excerpt.substring(0, 4500)}`
   ).join("\n\n");
 
   const response = await aiFetch("https://api.anthropic.com/v1/messages", {
@@ -5007,6 +4921,7 @@ Transcript Excerpt: ${ep.transcript_excerpt.substring(0, 3000)}`
   // Map episode_index to episode_id
   const clips: ClipMarker[] = (result.clips || []).map(c => ({
     episode_id: episodes[c.episode_index - 1]?.id || "",
+    story_index: c.episode_index,
     quote: c.quote,
     context: `Clip from story ${c.episode_index}`,
   })).filter(c => c.episode_id);
