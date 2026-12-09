@@ -896,17 +896,24 @@ def tts_with_clips_web(request: dict) -> dict:
                     clip_path = tempfile.mktemp(suffix=".mp3")
                     temp_files.append(clip_path)
 
-                    # Fast seek to just before the cut, then a decoded seek so the
-                    # clip starts on the quoted words instead of the previous mp3 frame.
-                    preroll = min(float(start_s), 10.0)
+                    # Fast seek to just before the cut, then trim by sample.
+                    # An output -ss of the remaining offset produced a full-length
+                    # silent file (loudnorm filled the gap), which is what played
+                    # in the digest.
+                    lead = 10.0
+                    preroll = max(0.0, float(start_s) - lead)
                     fine = float(start_s) - preroll
                     subprocess.run([
                         "ffmpeg", "-y",
-                        "-ss", str(preroll),
+                        "-ss", f"{preroll:.3f}",
                         "-i", dl_path,
-                        "-ss", str(fine),
-                        "-t", str(duration),
-                        "-af", "loudnorm=I=-16:TP=-1.5:LRA=11,afade=t=in:d=0.3,afade=t=out:st=" + str(max(0, duration-0.5)) + ":d=0.5",
+                        "-t", f"{fine + float(duration) + 1:.3f}",
+                        "-af", (
+                            f"atrim=start={fine:.3f}:duration={float(duration):.3f},"
+                            "asetpts=PTS-STARTPTS,"
+                            "loudnorm=I=-16:TP=-1.5:LRA=11,"
+                            f"afade=t=in:d=0.3,afade=t=out:st={max(0.0, float(duration) - 0.5):.3f}:d=0.5"
+                        ),
                         "-ar", "24000",
                         "-ac", "1",
                         "-b:a", "128k",
