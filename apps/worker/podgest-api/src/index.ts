@@ -21,8 +21,10 @@ import {
   type SpecialQueueMessage,
 } from './special-episode';
 import {
+  alignClipMarkers,
   buildTranscriptExcerpt,
   findClipTimestamps,
+  type ClipCandidate,
   type TranscriptSegment,
 } from './clip-timestamps';
 
@@ -4009,6 +4011,8 @@ interface DigestScript {
 
 interface ClipMarker {
   episode_id: string;
+  /** 1-based story number, the N in the script's [CLIP:N]. */
+  story_index: number;
   quote: string;  // The text to find in transcript for timestamp lookup
   context: string;  // Brief description of why this clip is interesting
 }
@@ -4409,34 +4413,39 @@ async function handleGenerateDigest(request: Request, env: Env, ctx: ExecutionCo
     
     console.log(`[Digest] Script generated: ${script.word_count} words, ${script.clips.length} clips requested`);
 
-    // 6. Resolve clip markers to actual timestamps using transcript segments
-    const resolvedClips: ResolvedClip[] = [];
+    // 6. Resolve each requested clip, then pin every [CLIP:N] marker to a clip
+    // from that same story so a cutaway cannot play another show's audio.
+    const candidates: ClipCandidate<Omit<ResolvedClip, "marker_index" | "quote">>[] = [];
     for (let clipIdx = 0; clipIdx < script.clips.length; clipIdx++) {
       const clip = script.clips[clipIdx];
       const transcript = episodeTranscripts.get(clip.episode_id);
       const episode = episodes.find(ep => ep.id === clip.episode_id);
       
-      console.log(`[Clip ${clipIdx + 1}] episode_id=${clip.episode_id}, has_segments=${!!transcript?.segments}, segment_count=${transcript?.segments?.length || 0}, has_audio=${!!episode?.audio_url}`);
+      console.log(`[Clip ${clipIdx + 1}] story=${clip.story_index} episode_id=${clip.episode_id}, has_segments=${!!transcript?.segments}, segment_count=${transcript?.segments?.length || 0}, has_audio=${!!episode?.audio_url}`);
       console.log(`[Clip ${clipIdx + 1}] quote: "${clip.quote.substring(0, 80)}..."`);
       
-      if (!transcript?.segments || !episode?.audio_url) continue;
-
-      const resolved = findClipTimestamps(clip.quote, transcript.segments);
+      const resolved =
+        transcript?.segments && episode?.audio_url
+          ? findClipTimestamps(clip.quote, transcript.segments)
+          : null;
       console.log(`[Clip ${clipIdx + 1}] match result: ${resolved ? `${resolved.start.toFixed(1)}s-${resolved.end.toFixed(1)}s` : 'NO MATCH'}`);
-      
-      if (resolved) {
-        resolvedClips.push({
-          episode_id: clip.episode_id,
-          audio_url: episode.audio_url,
-          start_seconds: resolved.start,
-          end_seconds: resolved.end,
-          quote: clip.quote,
-          marker_index: clipIdx + 1,
-        });
-      }
+      candidates.push({
+        storyIndex: clip.story_index,
+        quote: clip.quote,
+        resolved: resolved && episode?.audio_url
+          ? {
+              episode_id: clip.episode_id,
+              audio_url: episode.audio_url,
+              start_seconds: resolved.start,
+              end_seconds: resolved.end,
+            }
+          : null,
+      });
     }
-    resolvedClips.sort((a, b) => a.marker_index - b.marker_index);
-    console.log(`[Digest] Resolved ${resolvedClips.length}/${script.clips.length} clips to timestamps`);
+    const aligned = alignClipMarkers(script.script, candidates);
+    script.script = aligned.script;
+    const resolvedClips: ResolvedClip[] = aligned.clips;
+    console.log(`[Digest] Pinned ${resolvedClips.length}/${script.clips.length} clips to script markers`);
     
     // 5. Save pending digest record first (so we can update it when TTS completes)
     const digestId = crypto.randomUUID();
@@ -4795,6 +4804,7 @@ The clip will be automatically extracted and spliced into the audio at that poin
 
 CLIP GUIDELINES:
 - Include 3-4 clips per digest (aim for at least 3)
+- Every [CLIP:N] marker in the script needs exactly one entry in the "clips" array with episode_index N, quoted from Story N's transcript. Never put a marker in the script without its clips entry
 - Place the [CLIP:N] marker AFTER your lead-in to the quote (e.g., "Here's how they put it: [CLIP:2]")
 - Only clip moments that are genuinely compelling: a strong quote, a surprising stat, an emotional moment
 - Each clip plays about 20-45 seconds of the original audio, starting at the quote and continuing long enough to hear the point
@@ -4911,6 +4921,7 @@ Transcript Excerpt (timestamped windows from the start, middle, and later in the
   // Map episode_index to episode_id
   const clips: ClipMarker[] = (result.clips || []).map(c => ({
     episode_id: episodes[c.episode_index - 1]?.id || "",
+    story_index: c.episode_index,
     quote: c.quote,
     context: `Clip from story ${c.episode_index}`,
   })).filter(c => c.episode_id);

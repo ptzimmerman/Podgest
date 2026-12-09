@@ -122,6 +122,48 @@ export function findClipTimestamps(
   return { start, end };
 }
 
+export interface ClipCandidate<T> {
+  /** Story number the model put in [CLIP:N]. */
+  storyIndex: number;
+  quote: string;
+  resolved: T | null;
+}
+
+/**
+ * The model writes [CLIP:N] with N = story number, and the audio builder plays
+ * clips by marker number. Pair each marker with a resolved clip for that same
+ * story, in script order, and renumber the markers 1..k so marker k can only
+ * play clip k. A marker with no resolved clip becomes the narrated quote, or
+ * disappears when the model never supplied one.
+ */
+export function alignClipMarkers<T>(
+  script: string,
+  candidates: ClipCandidate<T>[]
+): { script: string; clips: Array<T & { marker_index: number; quote: string }> } {
+  const used = new Set<number>();
+  const clips: Array<T & { marker_index: number; quote: string }> = [];
+  const rewritten = script.replace(/\[CLIP:(\d+)\]/g, (_match, raw: string) => {
+    const story = Number(raw);
+    let fallback: ClipCandidate<T> | null = null;
+    for (let i = 0; i < candidates.length; i++) {
+      const candidate = candidates[i];
+      if (used.has(i) || candidate.storyIndex !== story) continue;
+      if (candidate.resolved) {
+        used.add(i);
+        const marker = clips.length + 1;
+        clips.push({ ...candidate.resolved, marker_index: marker, quote: candidate.quote });
+        return `[CLIP:${marker}]`;
+      }
+      if (!fallback) {
+        fallback = candidate;
+        used.add(i);
+      }
+    }
+    return fallback ? ` "${fallback.quote.trim()}" ` : " ";
+  });
+  return { script: rewritten.replace(/[ \t]{2,}/g, " "), clips };
+}
+
 /** Opening, middle, and late windows so a quote can come from the episode, not only its first minute. */
 export function buildTranscriptExcerpt(
   transcript: { text?: string; segments?: TranscriptSegment[] } | null | undefined

@@ -819,9 +819,15 @@ def tts_with_clips_web(request: dict) -> dict:
         # Split script on [CLIP:N] markers into segments
         # Pattern: [CLIP:1], [CLIP:2], etc.
         parts = re.split(r'\[CLIP:\d+\]', script)
-        clip_positions = [m.start() for m in re.finditer(r'\[CLIP:\d+\]', script)]
+        marker_numbers = [int(n) for n in re.findall(r'\[CLIP:(\d+)\]', script)]
+        # Marker N plays the clip whose marker_index is N. Handing clips out by
+        # list position let one unresolved clip shift every later cutaway onto
+        # a different show.
+        clips_by_marker = {
+            int(c["marker_index"]): c for c in clips if c.get("marker_index") is not None
+        }
         
-        print(f"📦 Script split into {len(parts)} text segments with {len(clip_positions)} clip insertion points")
+        print(f"📦 Script split into {len(parts)} text segments with {len(marker_numbers)} clip insertion points")
         
         # Generate TTS for each text segment
         MAX_CHUNK_SIZE = 4000
@@ -866,8 +872,12 @@ def tts_with_clips_web(request: dict) -> dict:
                         temp_files.append(f.name)
             
             # After this text segment, insert the corresponding clip (if one exists)
-            if seg_idx < len(clips):
-                clip = clips[seg_idx]
+            clip = None
+            if seg_idx < len(marker_numbers):
+                clip = clips_by_marker.get(marker_numbers[seg_idx])
+                if clip is None:
+                    print(f"⚠️ No clip for marker [CLIP:{marker_numbers[seg_idx]}]; skipping cutaway")
+            if clip is not None:
                 clip_url = clip["audio_url"]
                 start_s = clip["start_seconds"]
                 end_s = clip["end_seconds"]

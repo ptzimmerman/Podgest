@@ -1,9 +1,49 @@
 import { describe, expect, it } from "vitest";
 import {
+  alignClipMarkers,
   buildTranscriptExcerpt,
   findClipTimestamps,
   type TranscriptSegment,
 } from "../src/clip-timestamps";
+
+describe("alignClipMarkers", () => {
+  const clip = (episode: string) => ({ episode_id: episode, audio_url: `https://a/${episode}.mp3`, start_seconds: 1, end_seconds: 30 });
+
+  it("plays each marker's own story even when the clip list is in a different order", () => {
+    const script = "Octopus first: [CLIP:3] Then GTA: [CLIP:1] Then encryption: [CLIP:2]";
+    const out = alignClipMarkers(script, [
+      { storyIndex: 1, quote: "gta quote", resolved: clip("gta") },
+      { storyIndex: 2, quote: "crypto quote", resolved: clip("crypto") },
+      { storyIndex: 3, quote: "octopus quote", resolved: clip("octopus") },
+    ]);
+    expect(out.script).toBe("Octopus first: [CLIP:1] Then GTA: [CLIP:2] Then encryption: [CLIP:3]");
+    expect(out.clips.map((c) => [c.marker_index, c.episode_id])).toEqual([
+      [1, "octopus"],
+      [2, "gta"],
+      [3, "crypto"],
+    ]);
+  });
+
+  it("narrates an unmatched quote instead of shifting later clips onto other shows", () => {
+    const script = "A: [CLIP:1] B: [CLIP:2] C: [CLIP:3]";
+    const out = alignClipMarkers(script, [
+      { storyIndex: 1, quote: "first", resolved: clip("one") },
+      { storyIndex: 2, quote: "second line", resolved: null },
+      { storyIndex: 3, quote: "third", resolved: clip("three") },
+    ]);
+    expect(out.script).toBe('A: [CLIP:1] B: "second line" C: [CLIP:2]');
+    expect(out.clips.map((c) => [c.marker_index, c.episode_id])).toEqual([
+      [1, "one"],
+      [2, "three"],
+    ]);
+  });
+
+  it("drops a marker the model gave no clip for", () => {
+    const out = alignClipMarkers("Here it is: [CLIP:4] and on.", []);
+    expect(out.script).toBe("Here it is: and on.");
+    expect(out.clips).toEqual([]);
+  });
+});
 
 /** The matcher this change replaces. Kept so the real-episode test can show the old cut. */
 function legacyFindClipTimestamps(
