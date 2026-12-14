@@ -810,9 +810,10 @@ export function Settings() {
                   ChatGPT Desktop
                 </summary>
                 <div className="mt-2 ml-6 text-sm text-gray-600 dark:text-gray-400 space-y-2">
-                  <p>1. Open ChatGPT Desktop → Settings → Developer Mode</p>
-                  <p>2. Click "Add MCP Connector"</p>
-                  <p>3. Paste the MCP Server URL and connect</p>
+                  <p>1. Open ChatGPT → Settings → Apps &amp; Connectors (or Developer Mode) → Add connector</p>
+                  <p>2. Paste <code className="bg-gray-100 dark:bg-gray-700 px-1 rounded">{mcpServerUrl}/mcp</code></p>
+                  <p>The address above this section is the server root, which only answers a health check. ChatGPT needs the <code className="bg-gray-100 dark:bg-gray-700 px-1 rounded">/mcp</code> path or it connects and finds no tools.</p>
+                  <p>3. Sign in with Google when prompted</p>
                 </div>
               </details>
 

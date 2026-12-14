@@ -949,22 +949,31 @@ export default {
       return handleEmbedContent(request, env);
     }
     
-    // Generate digest (user JWT or admin key)
+    // Generate digest (user JWT or admin key).
+    // The dashboard calls this with credentials: 'include'. Every response,
+    // including 401/429/4xx from inside handleGenerateDigest, must carry CORS
+    // headers. A response without them is hidden by the browser and the
+    // Generate button surfaces it as "Failed to fetch".
     if (url.pathname === "/api/generate-digest" && request.method === "POST") {
-      const auth = await requireAuth(request, env);
-      if (auth instanceof Response) return auth;
-      
-      // Rate limit: max 3 digest generations per user per hour (costs ~$0.10-0.50 each in AI API calls)
-      // Admin key bypasses rate limit for cron/automated calls
-      const isAdminCall = requireAdminAuth(request, env) === null;
-      if (!isAdminCall) {
-        const rateLimitUserId = 'userId' in auth ? auth.userId : 'unknown';
-        if (!checkRateLimit(`digest:${rateLimitUserId}`, 3, 60 * 60 * 1000)) {
-          return json({ error: "Rate limited: max 3 digest generations per hour" }, 429);
+      try {
+        const auth = await requireAuth(request, env);
+        if (auth instanceof Response) return withCors(auth, request);
+
+        // Rate limit: max 3 digest generations per user per hour (costs ~$0.10-0.50 each in AI API calls)
+        // Admin key bypasses rate limit for cron/automated calls
+        const isAdminCall = requireAdminAuth(request, env) === null;
+        if (!isAdminCall) {
+          const rateLimitUserId = 'userId' in auth ? auth.userId : 'unknown';
+          if (!checkRateLimit(`digest:${rateLimitUserId}`, 3, 60 * 60 * 1000)) {
+            return withCors(json({ error: "Rate limited: max 3 digest generations per hour" }, 429), request);
+          }
         }
+
+        return withCors(await handleGenerateDigest(request, env, ctx), request);
+      } catch (error) {
+        console.error("[GenerateDigest] Unhandled error:", error);
+        return withCors(json({ error: "Failed to start digest generation" }, 500), request);
       }
-      
-      return handleGenerateDigest(request, env, ctx);
     }
     
     // Scheduled digest generation (admin only - called by pg_cron via /api/daily-cron)
