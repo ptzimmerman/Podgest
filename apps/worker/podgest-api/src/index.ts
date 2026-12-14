@@ -812,11 +812,19 @@ async function requireAuth(request: Request, env: Env): Promise<{ userId: string
 }
 
 /**
- * Validate that a string is a valid UUID v4 format.
- * Prevents PostgREST filter injection when interpolating into query strings.
+ * Validate that a string is a UUID. Used for ids this worker generates
+ * with crypto.randomUUID(), such as digests and episodes.
  */
 function isValidUUID(value: string): boolean {
   return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value);
+}
+
+/**
+ * User ids are either legacy Supabase UUIDs or Better Auth's default
+ * 32-character alphanumeric ids. New Google sign-ups get the latter.
+ */
+function isValidUserId(value: string): boolean {
+  return isValidUUID(value) || /^[A-Za-z0-9]{21,64}$/.test(value);
 }
 
 /**
@@ -969,7 +977,7 @@ export default {
           }
         }
 
-        return withCors(await handleGenerateDigest(request, env, ctx), request);
+        return withCors(await handleGenerateDigest(request, env, ctx, auth.userId), request);
       } catch (error) {
         console.error("[GenerateDigest] Unhandled error:", error);
         return withCors(json({ error: "Failed to start digest generation" }, 500), request);
@@ -986,7 +994,7 @@ export default {
     // RSS feed for Spotify (support both GET and HEAD for podcast apps)
     if (url.pathname.startsWith("/feed/") && (request.method === "GET" || request.method === "HEAD")) {
       const userId = url.pathname.replace("/feed/", "").replace(".xml", "");
-      if (!isValidUUID(userId)) {
+      if (!isValidUserId(userId)) {
         return json({ error: "Invalid feed ID" }, 400);
       }
       const baseUrl = `${url.protocol}//${url.host}`;
@@ -2736,7 +2744,7 @@ async function handleAdminDeleteUser(userId: string, env: Env): Promise<Response
 // Self-service account deletion - authenticated user deletes their own account
 async function handleDeleteAccount(userId: string, env: Env): Promise<Response> {
   try {
-    if (!isValidUUID(userId)) {
+    if (!isValidUserId(userId)) {
       return json({ error: "Invalid user ID" }, 400);
     }
 
@@ -4157,7 +4165,7 @@ async function handleScheduledDigest(env: Env): Promise<Response> {
   }
 }
 
-async function handleGenerateDigest(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+async function handleGenerateDigest(request: Request, env: Env, ctx: ExecutionContext, authenticatedUserId?: string): Promise<Response> {
   let userId = "00000000-0000-0000-0000-000000000000";
   try {
     const body = await request.json() as { 
@@ -4169,10 +4177,13 @@ async function handleGenerateDigest(request: Request, env: Env, ctx: ExecutionCo
     const forceGenerate = body.force === true;
     
     const hoursBack = body.hours_back || 24;
-    userId = body.user_id || "00000000-0000-0000-0000-000000000000";
+    // A signed-in call uses the session user. The body value is only for
+    // admin and internal callers, so one account cannot target another.
+    userId = authenticatedUserId && authenticatedUserId !== "admin"
+      ? authenticatedUserId
+      : (body.user_id || "00000000-0000-0000-0000-000000000000");
     
-    // Validate user_id is a proper UUID
-    if (!isValidUUID(userId)) {
+    if (!isValidUserId(userId)) {
       return json({ error: "Invalid user_id format" }, 400);
     }
     
@@ -4578,7 +4589,7 @@ async function handleGenerateDigest(request: Request, env: Env, ctx: ExecutionCo
 
     // Record the failure so it surfaces in the Activity page and the
     // out-of-credits banner. Never clobber a completed digest for the day.
-    if (isValidUUID(userId) && userId !== "00000000-0000-0000-0000-000000000000") {
+    if (isValidUserId(userId) && userId !== "00000000-0000-0000-0000-000000000000") {
       try {
         const digestDate = new Date().toISOString().split('T')[0];
         const existing = await one<{ id: string; status: string }>(
