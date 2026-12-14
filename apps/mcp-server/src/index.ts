@@ -1320,14 +1320,42 @@ const defaultHandler = {
       return new Response(null, { headers: corsHeaders });
     }
 
-    // Health check
-    if (url.pathname === "/health" || url.pathname === "/") {
+    // Health check. GET only — POST / is rewritten to the MCP endpoint
+    // before it reaches this handler, so a client pointed at the site root
+    // still speaks MCP instead of receiving this document.
+    if ((url.pathname === "/health" || url.pathname === "/") && (request.method === "GET" || request.method === "HEAD")) {
       return new Response(JSON.stringify({
         status: "ok",
         service: "podgest-mcp",
         version: "2.0.0",
       }), {
         headers: { ...corsHeaders, "Content-Type": "application/json" },
+      });
+    }
+
+    // RFC 9728 protected-resource metadata. ChatGPT (and other remote MCP
+    // clients) will not list tools until they can discover the authorization
+    // server from a 401. This library's audience check compares the token
+    // audience to the origin with no path, so `resource` must be the origin.
+    if (
+      url.pathname === "/.well-known/oauth-protected-resource" ||
+      url.pathname === "/.well-known/oauth-protected-resource/mcp" ||
+      url.pathname === "/.well-known/oauth-protected-resource/sse"
+    ) {
+      const origin = url.hostname === "localhost" || url.hostname === "127.0.0.1"
+        ? url.origin
+        : "https://mcp.podgest.app";
+      return new Response(JSON.stringify({
+        resource: origin,
+        authorization_servers: [origin],
+        scopes_supported: ["openid", "profile", "email"],
+        bearer_methods_supported: ["header"],
+      }), {
+        headers: {
+          ...corsHeaders,
+          "Content-Type": "application/json",
+          "Cache-Control": "public, max-age=3600",
+        },
       });
     }
 
@@ -1516,7 +1544,7 @@ function renderErrorPage(message: string): string {
 // EXPORT OAUTH PROVIDER
 // ============================================
 
-export default new OAuthProvider({
+const oauthProvider = new OAuthProvider({
   apiRoute: ["/mcp", "/sse"],
   apiHandler: mcpApiHandler,
   defaultHandler: defaultHandler,
@@ -1527,3 +1555,50 @@ export default new OAuthProvider({
   // Refresh tokens valid for 1 year
   refreshTokenTTL: 31536000,
 });
+
+// The settings page tells people to paste https://mcp.podgest.app. That URL's
+// GET is a health check, so ChatGPT connects and reports that it found no
+// tools. MCP-shaped requests to the root are forwarded to the real endpoint.
+function routeMcpRequest(request: Request): Request {
+  const url = new URL(request.url);
+  if (url.pathname !== "/") return request;
+
+  const accept = request.headers.get("Accept") || "";
+  const wantsStream = accept.includes("text/event-stream");
+  if (request.method === "POST" || (request.method === "GET" && wantsStream)) {
+    url.pathname = request.method === "GET" && wantsStream ? "/sse" : "/mcp";
+    return new Request(url, request);
+  }
+  return request;
+}
+
+function withResourceMetadata(response: Response, request: Request): Response {
+  if (response.status !== 401) return response;
+  const url = new URL(request.url);
+  if (url.pathname !== "/mcp" && url.pathname !== "/sse" && url.pathname !== "/") return response;
+
+  const existing = response.headers.get("WWW-Authenticate");
+  if (!existing || existing.includes("resource_metadata=")) return response;
+
+  const origin = url.hostname === "localhost" || url.hostname === "127.0.0.1"
+    ? url.origin
+    : "https://mcp.podgest.app";
+  const headers = new Headers(response.headers);
+  headers.set(
+    "WWW-Authenticate",
+    `${existing}, resource_metadata="${origin}/.well-known/oauth-protected-resource"`
+  );
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
+
+export default {
+  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+    const routed = routeMcpRequest(request);
+    const response = await oauthProvider.fetch(routed, env, ctx);
+    return withResourceMetadata(response, routed);
+  },
+};
