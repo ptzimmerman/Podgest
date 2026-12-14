@@ -204,9 +204,14 @@ pnpm --filter web dev
 # Deploy API worker
 cd apps/worker/podgest-api && npx wrangler deploy
 
+# Deploy MCP server
+cd apps/mcp-server && npx wrangler deploy
+
 # Deploy web dashboard
 cd apps/web && npm run build && npx wrangler pages deploy dist --project-name=podgest-web
 ```
+
+Pushes to `main` deploy all three through [`.github/workflows/deploy.yml`](.github/workflows/deploy.yml). That workflow reads `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` from the repository Actions secrets. You can also run it from the Actions tab.
 
 ## Documentation
 
