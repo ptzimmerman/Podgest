@@ -199,17 +199,21 @@ const TOOLS: MCPTool[] = [
   },
   {
     name: "recent_episodes",
-    description: "Get the most recent episodes across all subscribed podcasts. podcast_name is always the episode's real show name, even when the episode arrived via an aggregator feed.",
+    description: "Get the most recent episodes across all subscribed podcasts. podcast_name is always the episode's real show name, even when the episode arrived via an aggregator feed. Returns one page of at most 50 episodes. When has_more is true, call again with offset set to next_offset and the same limit and days_back until has_more is false.",
     inputSchema: {
       type: "object",
       properties: {
         limit: {
           type: "number",
-          description: "Number of episodes to return (default: 10, max: 50)",
+          description: "Page size (default: 10, max: 50). Keep this the same while paging.",
         },
         days_back: {
           type: "number",
-          description: "Only show episodes from the last N days (default: 7)",
+          description: "Only show episodes from the last N days (default: 7). Keep this the same while paging.",
+        },
+        offset: {
+          type: "number",
+          description: "Number of matching episodes to skip (default: 0, max: 2000). When has_more is true, pass next_offset from the previous result.",
         },
       },
     },
@@ -649,13 +653,31 @@ async function listPodcasts(
   return { podcasts };
 }
 
+const RECENT_EPISODES_MAX_PAGE = 50;
+const RECENT_EPISODES_MAX_OFFSET = 2000;
+
 async function recentEpisodes(
   limit: number = 10,
   daysBack: number = 7,
+  offset: number = 0,
   userId: string,
   env: Env
-): Promise<{ episodes: Array<{ id: string; podcast_name: string; title: string; published_at: string; has_transcript: boolean }> }> {
-  console.log(`[recentEpisodes] Fetching for user: ${userId}`);
+): Promise<{
+  episodes: Array<{ id: string; podcast_name: string; title: string; published_at: string; has_transcript: boolean }>;
+  has_more: boolean;
+  next_offset: number | null;
+}> {
+  // One page per call. Callers walk next_offset themselves, so a long list
+  // never turns into one request that can run out the worker.
+  const pageSize = Math.min(
+    Math.max(Number.isFinite(limit) ? Math.floor(limit) : 10, 1),
+    RECENT_EPISODES_MAX_PAGE
+  );
+  const pageOffset = Math.min(
+    Math.max(Number.isFinite(offset) ? Math.floor(offset) : 0, 0),
+    RECENT_EPISODES_MAX_OFFSET
+  );
+  console.log(`[recentEpisodes] Fetching for user: ${userId} limit=${pageSize} offset=${pageOffset}`);
   
   const cutoffDate = new Date();
   cutoffDate.setDate(cutoffDate.getDate() - daysBack);
@@ -671,26 +693,33 @@ async function recentEpisodes(
   const feedNameMap = new Map(subscriptions.map(s => [s.feed_url, s.podcast_title]));
 
   if (feedUrls.length === 0) {
-    return { episodes: [] };
+    return { episodes: [], has_more: false, next_offset: null };
   }
 
   // Episodes link by feed_url, not subscription_id
-  // Also fetch description to extract original podcast name
-  const episodes = await all<{ id: string; title: string; published_at: string; feed_url: string; description: string | null }>(
+  // Also fetch description to extract original podcast name.
+  // Read one extra row to know whether another page exists without a count query.
+  const rows = await all<{ id: string; title: string; published_at: string; feed_url: string; description: string | null }>(
     env.DB,
     `SELECT id, title, published_at, feed_url, description
      FROM episodes
      WHERE feed_url IN (${placeholders(feedUrls.length)})
        AND published_at >= ?
-     ORDER BY published_at DESC
-     LIMIT ?`,
+     ORDER BY published_at DESC, id DESC
+     LIMIT ? OFFSET ?`,
     ...feedUrls,
     cutoffDate.toISOString(),
-    Math.min(limit, 50)
+    pageSize + 1,
+    pageOffset
   );
 
+  const hasAnotherRow = rows.length > pageSize;
+  const episodes = hasAnotherRow ? rows.slice(0, pageSize) : rows;
+  const nextOffset = pageOffset + pageSize;
+  const hasMore = hasAnotherRow && nextOffset <= RECENT_EPISODES_MAX_OFFSET;
+
   if (episodes.length === 0) {
-    return { episodes: [] };
+    return { episodes: [], has_more: false, next_offset: null };
   }
 
   // Check which episodes have transcripts
@@ -714,6 +743,8 @@ async function recentEpisodes(
         has_transcript: hasTranscript.has(e.id),
       };
     }),
+    has_more: hasMore,
+    next_offset: hasMore ? nextOffset : null,
   };
 }
 
@@ -1138,6 +1169,7 @@ async function handleMCPRequest(
             result = await recentEpisodes(
               toolArgs.limit as number | undefined,
               toolArgs.days_back as number | undefined,
+              toolArgs.offset as number | undefined,
               userId,
               env
             );
