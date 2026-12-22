@@ -27,6 +27,10 @@ import {
   type ClipCandidate,
   type TranscriptSegment,
 } from './clip-timestamps';
+import {
+  callClaudeForTopics,
+  type TopicExtractionResult,
+} from './topics';
 
 export interface Env {
   ANTHROPIC_API_KEY: string;
@@ -2000,14 +2004,6 @@ Alright, that's the quick tour. Welcome aboard!`;
 // TOPIC EXTRACTION (Claude)
 // ============================================
 
-interface TopicExtractionResult {
-  topics: string[];
-  themes: string[];
-  summary: string;
-  key_points: string[];
-  sentiment: "positive" | "negative" | "neutral" | "mixed";
-}
-
 async function extractTopicsForEpisode(episodeId: string, transcriptText: string, env: Env): Promise<void> {
   console.log(`[Topics] Starting extraction for episode: ${episodeId}`);
   
@@ -2082,93 +2078,6 @@ async function extractTopicsForEpisode(episodeId: string, transcriptText: string
     
   } catch (error) {
     console.error(`[Topics] Error for episode ${episodeId}:`, error);
-  }
-}
-
-async function callClaudeForTopics(transcriptText: string, apiKey: string, keyUserId?: string): Promise<TopicExtractionResult> {
-  // Truncate if too long (Claude has ~200k context, but we'll be conservative)
-  const maxChars = 100000;
-  const text = transcriptText.length > maxChars 
-    ? transcriptText.substring(0, maxChars) + "\n\n[Transcript truncated...]"
-    : transcriptText;
-  
-  const systemPrompt = `You are an expert at analyzing podcast transcripts. Extract structured information from the transcript provided.
-
-Return a JSON object with exactly this structure:
-{
-  "topics": ["topic1", "topic2", ...],  // Main topics discussed (5-10 items)
-  "themes": ["theme1", "theme2", ...],  // Broader themes (3-5 items)
-  "summary": "A 2-3 sentence summary of the episode",
-  "key_points": ["point1", "point2", ...],  // Key takeaways (3-7 items)
-  "sentiment": "positive" | "negative" | "neutral" | "mixed"
-}
-
-Be specific with topics (e.g., "Federal Reserve interest rate policy" not just "economics").
-Keep the summary concise but informative.
-IMPORTANT: Return ONLY the raw JSON object. Do NOT wrap it in markdown code fences. Do NOT include any text before or after the JSON.`;
-
-  const response = await aiFetch("https://api.anthropic.com/v1/messages", {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      "x-api-key": apiKey,
-      "anthropic-version": "2023-06-01",
-    },
-    body: JSON.stringify({
-      model: "claude-sonnet-5",
-      max_tokens: 1024,
-      messages: [
-        {
-          role: "user",
-          content: `Analyze this podcast transcript and extract topics:\n\n${text}`,
-        },
-      ],
-      system: systemPrompt,
-    }),
-  }, { billing: "byok", user_id: keyUserId, purpose: "topics" });
-
-  if (!response.ok) {
-    const err = await response.text();
-    throw new Error(`Claude API error: ${response.status} - ${err}`);
-  }
-
-  const data = await response.json() as {
-    content: Array<{ type: string; text: string }>;
-  };
-  
-  const textContent = data.content.find(c => c.type === "text");
-  if (!textContent) {
-    throw new Error("No text content in Claude response");
-  }
-  
-  // Parse the JSON response - strip markdown code fences if present
-  try {
-    let jsonText = textContent.text.trim();
-    
-    // Remove markdown code fences if present
-    if (jsonText.startsWith("```json")) {
-      jsonText = jsonText.slice(7);
-    } else if (jsonText.startsWith("```")) {
-      jsonText = jsonText.slice(3);
-    }
-    if (jsonText.endsWith("```")) {
-      jsonText = jsonText.slice(0, -3);
-    }
-    jsonText = jsonText.trim();
-    
-    console.log("[Topics] Parsing JSON:", jsonText.substring(0, 200) + "...");
-    return JSON.parse(jsonText) as TopicExtractionResult;
-  } catch (parseError) {
-    console.error("[Topics] Failed to parse Claude response:", textContent.text.substring(0, 500));
-    console.error("[Topics] Parse error:", parseError);
-    // Return a fallback structure
-    return {
-      topics: ["Unable to extract topics"],
-      themes: ["Unknown"],
-      summary: "Topic extraction failed - raw response stored",
-      key_points: [],
-      sentiment: "neutral",
-    };
   }
 }
 
