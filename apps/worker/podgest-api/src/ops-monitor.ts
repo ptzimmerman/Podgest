@@ -4,11 +4,17 @@ import {
   handlePermanentApiKeyFailure,
   type ApiKeyProvider,
 } from "./api-key-alerts";
+import {
+  buildOpsFinishEmail,
+  buildOpsStartEmail,
+  sendOpsOwnerEmail,
+} from "./ops-email";
 
 export interface OpsMonitorEnv {
   DB: D1Database;
   RESEND_API_KEY: string;
   CURSOR_API_KEY?: string;
+  GITHUB_TOKEN?: string;
 }
 
 export type IncidentKind = "user_key" | "product";
@@ -154,6 +160,7 @@ async function dispatchProductAgent(
     "Diagnose the failure, fix product bugs in this repository, add a regression test, and open a pull request.",
     "Do not deploy, do not merge, and do not change any user's API keys.",
     "If the error is only a user billing or expired-key problem, stop and say so without changing code.",
+    "End with three lines: PROBLEM: ..., FIX: ..., PR: ...",
     "",
     `Source: ${incident.source}`,
     `Fingerprint: ${incident.fingerprint}`,
@@ -202,7 +209,179 @@ async function dispatchProductAgent(
     agent_id: agentId,
     fingerprint: incident.fingerprint,
   }));
+  try {
+    await sendOpsOwnerEmail(env, buildOpsStartEmail({
+      problem: incident.error,
+      source: incident.source,
+      agentUrl,
+    }));
+    await run(
+      env.DB,
+      `UPDATE ops_incidents SET start_email_sent_at = ? WHERE id = ?`,
+      new Date().toISOString(),
+      incident.id
+    );
+  } catch (error) {
+    console.error(`[Ops] Start email failed: ${error}`);
+  }
   return "dispatched";
+}
+
+const TERMINAL_AGENT_STATUSES = new Set([
+  "FINISHED",
+  "ERROR",
+  "EXPIRED",
+  "STOPPED",
+  "FAILED",
+]);
+
+async function cursorGet(
+  env: OpsMonitorEnv,
+  path: string
+): Promise<Record<string, unknown> | null> {
+  if (!env.CURSOR_API_KEY) return null;
+  const response = await fetch(`https://api.cursor.com${path}`, {
+    headers: { Authorization: `Bearer ${env.CURSOR_API_KEY}` },
+  });
+  if (!response.ok) {
+    console.error(`[Ops] Cursor ${path} failed: ${response.status}`);
+    return null;
+  }
+  return await response.json() as Record<string, unknown>;
+}
+
+function lastAssistantText(conversation: Record<string, unknown> | null): string {
+  const messages = Array.isArray(conversation?.messages) ? conversation.messages : [];
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const message = messages[i] as { type?: string; text?: string };
+    if (message?.type === "assistant_message" && message.text?.trim()) {
+      return message.text.trim();
+    }
+  }
+  return "The agent finished without a written summary.";
+}
+
+async function githubJson(
+  env: OpsMonitorEnv,
+  path: string
+): Promise<Record<string, unknown> | null> {
+  if (!env.GITHUB_TOKEN) return null;
+  const response = await fetch(`https://api.github.com${path}`, {
+    headers: {
+      Authorization: `Bearer ${env.GITHUB_TOKEN}`,
+      Accept: "application/vnd.github+json",
+      "User-Agent": "podgest-ops-monitor",
+    },
+  });
+  if (!response.ok) {
+    console.error(`[Ops] GitHub ${path} failed: ${response.status}`);
+    return null;
+  }
+  return await response.json() as Record<string, unknown>;
+}
+
+export async function resolveDeployStatus(
+  env: OpsMonitorEnv,
+  prUrl: string | null
+): Promise<string> {
+  if (!prUrl) return "Deployment did not go out. The agent did not open a pull request.";
+  if (!env.GITHUB_TOKEN) {
+    return `Deployment status unknown. Pull request: ${prUrl}`;
+  }
+  const match = prUrl.match(/github\.com\/[^/]+\/[^/]+\/pull\/(\d+)/);
+  if (!match) return `Deployment status unknown. Pull request: ${prUrl}`;
+  const pr = await githubJson(env, `/repos/ptzimmerman/Podgest/pulls/${match[1]}`);
+  if (!pr) return `Deployment status unknown. Pull request: ${prUrl}`;
+  if (pr.merged !== true) {
+    return `Deployment did not go out. The pull request is still ${String(pr.state ?? "open")}.`;
+  }
+  const mergedAt = typeof pr.merged_at === "string" ? pr.merged_at : null;
+  const runs = await githubJson(
+    env,
+    "/repos/ptzimmerman/Podgest/actions/workflows/deploy.yml/runs?branch=main&per_page=5"
+  );
+  const workflowRuns = Array.isArray(runs?.workflow_runs) ? runs.workflow_runs : [];
+  const deploy = workflowRuns.find((entry) => {
+    const run = entry as { created_at?: string; conclusion?: string | null; status?: string };
+    return !mergedAt || (run.created_at ?? "") >= mergedAt;
+  }) as { conclusion?: string | null; status?: string; html_url?: string } | undefined;
+  if (!deploy) {
+    return "The pull request merged, but no production deploy run was found yet.";
+  }
+  if (deploy.status !== "completed") {
+    return `The pull request merged and production deploy is ${deploy.status ?? "running"}.`;
+  }
+  if (deploy.conclusion === "success") {
+    return "Deployment went out. Production deploy succeeded.";
+  }
+  return `The pull request merged, but production deploy ${deploy.conclusion ?? "failed"}.`;
+}
+
+export async function followUpDispatchedAgents(env: OpsMonitorEnv): Promise<number> {
+  const rows = await all<{
+    id: string;
+    source: string;
+    error_message: string;
+    agent_id: string;
+    agent_url: string | null;
+  }>(
+    env.DB,
+    `SELECT id, source, error_message, agent_id, agent_url
+     FROM ops_incidents
+     WHERE kind = 'product'
+       AND agent_id IS NOT NULL
+       AND finish_email_sent_at IS NULL
+       AND status = 'agent_dispatched'`
+  );
+
+  let emailed = 0;
+  for (const row of rows) {
+    const agent = await cursorGet(env, `/v0/agents/${row.agent_id}`);
+    const status = typeof agent?.status === "string" ? agent.status : "";
+    if (!TERMINAL_AGENT_STATUSES.has(status)) continue;
+
+    const conversation = await cursorGet(env, `/v0/agents/${row.agent_id}/conversation`);
+    const target = (agent?.target ?? {}) as { prUrl?: string; url?: string };
+    const prUrl = target.prUrl ?? null;
+    const summary = typeof agent?.summary === "string" && agent.summary.trim()
+      ? agent.summary.trim()
+      : lastAssistantText(conversation);
+    const deployStatus = await resolveDeployStatus(env, prUrl);
+    const agentUrl = row.agent_url ?? target.url ?? null;
+
+    await run(
+      env.DB,
+      `UPDATE ops_incidents
+       SET agent_summary = ?, pr_url = ?, deploy_status = ?, finished_at = ?
+       WHERE id = ?`,
+      summary.slice(0, 4000),
+      prUrl,
+      deployStatus,
+      new Date().toISOString(),
+      row.id
+    );
+
+    try {
+      await sendOpsOwnerEmail(env, buildOpsFinishEmail({
+        problem: row.error_message,
+        source: row.source,
+        agentUrl,
+        fix: summary,
+        prUrl,
+        deployStatus,
+      }));
+      await run(
+        env.DB,
+        `UPDATE ops_incidents SET finish_email_sent_at = ? WHERE id = ?`,
+        new Date().toISOString(),
+        row.id
+      );
+      emailed += 1;
+    } catch (error) {
+      console.error(`[Ops] Finish email failed: ${error}`);
+    }
+  }
+  return emailed;
 }
 
 export async function recordOpsFailure(
@@ -367,6 +546,7 @@ export async function runOpsMonitor(env: OpsMonitorEnv): Promise<OpsScanResult> 
     });
   }
 
-  console.log(JSON.stringify({ message: "ops_monitor_scan", ...result, since }));
+  const finishEmails = await followUpDispatchedAgents(env);
+  console.log(JSON.stringify({ message: "ops_monitor_scan", ...result, finishEmails, since }));
   return result;
 }
