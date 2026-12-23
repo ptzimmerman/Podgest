@@ -9,6 +9,7 @@ import {
   MAX_WATCHDOG_REQUEUES_PER_DAY,
   usableDigestStatus,
 } from './digest-recovery';
+import { classifyApiKeyFailure } from './api-key-alerts';
 import { recordOpsFailure, runOpsMonitor } from './ops-monitor';
 import {
   handleSpecialEpisode,
@@ -4551,8 +4552,12 @@ async function handleGenerateDigest(request: Request, env: Env, ctx: ExecutionCo
       );
     }
 
-    // Return user-friendly errors for known issues, generic message for unknown
-    if (message.includes("API key") || message.includes("quota") || message.includes("rate limit") || message.includes("credit balance") || message.includes("expired")) {
+    // Keep the real provider error for BYOK failures so the ops monitor
+    // does not treat an expired or invalid key as a product bug.
+    if (
+      classifyApiKeyFailure(message) ||
+      /api[ _-]?key|quota|rate limit|credit balance|expired/i.test(message)
+    ) {
       return json({ error: message }, 500);
     }
     return json({ error: "Digest generation failed. Please try again later." }, 500);

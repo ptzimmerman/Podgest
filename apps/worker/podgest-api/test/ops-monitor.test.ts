@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { classifyOpsError, fingerprintError } from "../src/ops-monitor";
+import { classifyOpsError, fingerprintError, isOpaqueFailure } from "../src/ops-monitor";
 
 describe("ops monitor classification", () => {
   it("treats an expired OpenAI key as a user-key incident", () => {
@@ -12,6 +12,12 @@ describe("ops monitor classification", () => {
   it("treats an unexpected worker exception as a product incident", () => {
     expect(classifyOpsError("Cannot read properties of undefined (reading 'clips')"))
       .toEqual({ kind: "product" });
+  });
+
+  it("treats generic digest wrappers as opaque so the real key error can be recovered", () => {
+    expect(isOpaqueFailure("Digest generation failed. Please try again later.")).toBe(true);
+    expect(isOpaqueFailure("queue_message_failed failed")).toBe(true);
+    expect(isOpaqueFailure("Claude API error: 401 - invalid x-api-key")).toBe(false);
   });
 
   it("fingerprints request ids and digest ids out of the error", () => {

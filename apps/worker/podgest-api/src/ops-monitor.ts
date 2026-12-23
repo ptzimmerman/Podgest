@@ -45,6 +45,30 @@ export function classifyOpsError(
   return { kind: "product" };
 }
 
+export function isOpaqueFailure(error: string): boolean {
+  const normalized = error.trim().toLowerCase();
+  return (
+    normalized === "digest generation failed. please try again later." ||
+    normalized.endsWith(" failed")
+  );
+}
+
+async function resolveFailureError(
+  env: OpsMonitorEnv,
+  error: string,
+  userId: string | null
+): Promise<string> {
+  if (!userId || !isOpaqueFailure(error)) return error;
+  const digest = await one<{ error_message: string | null }>(
+    env.DB,
+    `SELECT error_message FROM digests
+     WHERE user_id = ? AND status = 'failed' AND error_message IS NOT NULL
+     ORDER BY created_at DESC LIMIT 1`,
+    userId
+  );
+  return digest?.error_message || error;
+}
+
 function lookbackIso(now = new Date()): string {
   return new Date(now.getTime() - LOOKBACK_HOURS * 60 * 60 * 1000).toISOString();
 }
@@ -322,14 +346,15 @@ export async function runOpsMonitor(env: OpsMonitorEnv): Promise<OpsScanResult> 
   result.scannedPipelineFailures = pipelineFailures.length;
 
   for (const row of pipelineFailures) {
-    const error = row.error || `${row.step} failed`;
-    let userId: string | null = null;
+    let details: { user_id?: string; error?: string; final_error?: string } = {};
     try {
-      const details = row.details ? JSON.parse(row.details) as { user_id?: string } : {};
-      userId = details.user_id ?? null;
+      details = row.details ? JSON.parse(row.details) as typeof details : {};
     } catch {
-      userId = null;
+      details = {};
     }
+    const userId = details.user_id ?? null;
+    const rawError = row.error || details.final_error || details.error || `${row.step} failed`;
+    const error = await resolveFailureError(env, rawError, userId);
     const kind = classifyOpsError(error).kind;
     const fingerprint = `${kind}:${fingerprintError(error)}`;
     if (seen.has(fingerprint)) continue;
