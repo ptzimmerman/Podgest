@@ -32,4 +32,15 @@ describe("API-key failure alerts", () => {
     expect(classifyApiKeyFailure("403 downloading source podcast clip")).toBeNull();
     expect(classifyApiKeyFailure("network timeout")).toBeNull();
   });
+
+  it("classifies an expired OpenAI secret as an invalid key", () => {
+    expect(classifyApiKeyFailure(
+      "Error code: 401 - {'error': {'message': 'Your API key has expired. Create a new API key to continue.', 'type': 'invalid_request_error', 'code': 'expired_secret_key', 'param': None}, 'status': 401}",
+      "openai"
+    )).toEqual({
+      provider: "openai",
+      kind: "invalid_key",
+      reason: "OpenAI rejected the API key",
+    });
+  });
 });

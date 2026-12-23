@@ -29,7 +29,10 @@ export function classifyApiKeyFailure(
     normalized.includes("invalid api key") ||
     normalized.includes("incorrect api key") ||
     normalized.includes("authentication_error") ||
-    normalized.includes("invalid x-api-key");
+    normalized.includes("invalid x-api-key") ||
+    normalized.includes("expired_secret_key") ||
+    normalized.includes("api key has expired") ||
+    normalized.includes("api key expired");
 
   if (!permanentFailure) return null;
 
@@ -301,4 +304,40 @@ export async function notifyApiKeyFailureOnce(
     );
     throw error;
   }
+}
+
+/** Stop scheduling digests for a permanently failed BYOK key. */
+export async function markProviderKeyInvalid(
+  db: D1Database,
+  userId: string,
+  provider: ApiKeyProvider
+): Promise<void> {
+  const column = provider === "openai" ? "openai_valid" : "anthropic_valid";
+  await run(
+    db,
+    `UPDATE user_api_keys
+     SET ${column} = 0, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+     WHERE user_id = ?`,
+    userId
+  );
+}
+
+export async function handlePermanentApiKeyFailure(
+  env: AlertEnv,
+  input: {
+    userId: string;
+    error: string;
+    providerHint?: ApiKeyProvider;
+  }
+): Promise<ApiKeyFailure | null> {
+  const failure = classifyApiKeyFailure(input.error, input.providerHint);
+  if (!failure) return null;
+  await markProviderKeyInvalid(env.DB, input.userId, failure.provider);
+  await notifyApiKeyFailureOnce(env, {
+    userId: input.userId,
+    provider: failure.provider,
+    kind: failure.kind,
+    reason: failure.reason,
+  });
+  return failure;
 }

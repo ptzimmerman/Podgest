@@ -189,6 +189,7 @@ Worker secrets (set via `wrangler secret put`):
 |--------|-------------|
 | `API_KEY_ENCRYPTION_KEY` | AES-256 key for encrypting user API keys |
 | `ADMIN_API_KEY` | Admin endpoint authentication |
+| `CURSOR_API_KEY` | Optional. Lets the ops monitor launch a cloud agent for product bugs |
 | `BETTER_AUTH_SECRET` | Better Auth session signing secret |
 | `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` | Google OAuth client for sign-in |
 

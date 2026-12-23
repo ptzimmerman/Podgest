@@ -9,10 +9,7 @@ import {
   MAX_WATCHDOG_REQUEUES_PER_DAY,
   usableDigestStatus,
 } from './digest-recovery';
-import {
-  classifyApiKeyFailure,
-  notifyApiKeyFailureOnce,
-} from './api-key-alerts';
+import { recordOpsFailure, runOpsMonitor } from './ops-monitor';
 import {
   handleSpecialEpisode,
   isSpecialQueueMessage,
@@ -58,6 +55,9 @@ export interface Env {
   SESSIONS_KV: KVNamespace;
   // cf-aig-authorization token for the authenticated AI Gateway
   CF_AIG_TOKEN?: string;
+  // Cursor cloud-agent API key. Optional: product incidents are recorded
+  // either way, and an agent is launched only when this secret is set.
+  CURSOR_API_KEY?: string;
 }
 
 // Public base URL for the MEDIA bucket (R2 custom domain)
@@ -1162,6 +1162,14 @@ export default {
       const runId = url.pathname.replace("/api/pipeline/run/", "");
       return handlePipelineRunLogs(env, runId);
     }
+
+    // Scan recent digest/pipeline failures, notify BYOK users, dispatch an
+    // agent for product bugs. Admin only.
+    if (url.pathname === "/api/ops/scan" && request.method === "POST") {
+      const authError = requireAdminAuth(request, env);
+      if (authError) return authError;
+      return json(await runOpsMonitor(env));
+    }
     
     // BYOK: Validate API key (for Settings UI)
     if (url.pathname === "/api/validate-key" && request.method === "POST") {
@@ -1360,6 +1368,7 @@ export default {
         break;
       default:
         await runDigestWatchdog(env);
+        await runOpsMonitor(env);
         break;
     }
   },
@@ -1797,22 +1806,16 @@ async function handleTTSWebhook(
         payload.digest_id
       );
 
-      const keyFailure = classifyApiKeyFailure(
-        payload.error || "TTS generation failed",
-        "openai"
+      ctx.waitUntil(
+        recordOpsFailure(env, {
+          source: "tts_webhook",
+          error: payload.error || "TTS generation failed",
+          userId: existing.user_id,
+          providerHint: "openai",
+        }).catch((error) => {
+          console.error(`[TTS Webhook] Ops monitor failed: ${error}`);
+        })
       );
-      if (keyFailure) {
-        ctx.waitUntil(
-          notifyApiKeyFailureOnce(env, {
-            userId: existing.user_id,
-            provider: keyFailure.provider,
-            kind: keyFailure.kind,
-            reason: keyFailure.reason,
-          }).catch((error) => {
-            console.error(`[TTS Webhook] API-key alert failed: ${error}`);
-          })
-        );
-      }
 
       console.log(`[TTS Webhook] Digest ${payload.digest_id} failed: ${payload.error}`);
       return json({ success: true, status: "failed" });
@@ -3244,6 +3247,13 @@ async function handleQueueBatch(
           status: 'failed',
         });
         console.error(`[Queue] Message for user ${user_id.slice(0,8)} failed after ${message.attempts} attempts`);
+        await recordOpsFailure(env, {
+          source: "queue_message_failed",
+          error: errorMsg,
+          userId: user_id,
+        }).catch((opsError) => {
+          console.error(`[Queue] Ops monitor failed: ${opsError}`);
+        });
       }
       
       message.retry();
@@ -4530,23 +4540,19 @@ async function handleGenerateDigest(request: Request, env: Env, ctx: ExecutionCo
         console.error(`[Digest] Failed to record failure: ${recordErr}`);
       }
 
-      const keyFailure = classifyApiKeyFailure(message);
-      if (keyFailure) {
-        ctx.waitUntil(
-          notifyApiKeyFailureOnce(env, {
-            userId,
-            provider: keyFailure.provider,
-            kind: keyFailure.kind,
-            reason: keyFailure.reason,
-          }).catch((alertError) => {
-            console.error(`[Digest] API-key alert failed: ${alertError}`);
-          })
-        );
-      }
+      ctx.waitUntil(
+        recordOpsFailure(env, {
+          source: "digest_generation",
+          error: message,
+          userId,
+        }).catch((alertError) => {
+          console.error(`[Digest] Ops monitor failed: ${alertError}`);
+        })
+      );
     }
 
     // Return user-friendly errors for known issues, generic message for unknown
-    if (message.includes("API key") || message.includes("quota") || message.includes("rate limit") || message.includes("credit balance")) {
+    if (message.includes("API key") || message.includes("quota") || message.includes("rate limit") || message.includes("credit balance") || message.includes("expired")) {
       return json({ error: message }, 500);
     }
     return json({ error: "Digest generation failed. Please try again later." }, 500);
