@@ -10,7 +10,7 @@ import {
   usableDigestStatus,
 } from './digest-recovery';
 import { classifyApiKeyFailure } from './api-key-alerts';
-import { recordOpsFailure, runOpsMonitor } from './ops-monitor';
+import { followUpDispatchedAgents, recordOpsFailure, runOpsMonitor } from './ops-monitor';
 import {
   handleSpecialEpisode,
   isSpecialQueueMessage,
@@ -59,6 +59,8 @@ export interface Env {
   // Cursor cloud-agent API key. Optional: product incidents are recorded
   // either way, and an agent is launched only when this secret is set.
   CURSOR_API_KEY?: string;
+  // Optional GitHub token so the SRE finish email can report merge and deploy status.
+  GITHUB_TOKEN?: string;
 }
 
 // Public base URL for the MEDIA bucket (R2 custom domain)
@@ -1367,11 +1369,14 @@ export default {
       case "0 12 * * *":
         await handleDailyCron(env, ctx);
         break;
+      case "*/20 * * * *":
+        break;
       default:
         await runDigestWatchdog(env);
         await runOpsMonitor(env);
         break;
     }
+    await followUpDispatchedAgents(env);
   },
 };
 
