@@ -15,10 +15,13 @@ export const ELIGIBLE_DIGEST_PROFILES_SQL = `
       WHERE subscriptions.user_id = p.id AND subscriptions.is_active = 1
     )`;
 
+export const USABLE_DIGEST_STATUSES = ["generating", "completed", "skipped"] as const;
+
 export function usableDigestStatus(
   statuses: string[]
-): "generating" | "completed" | null {
+): "generating" | "completed" | "skipped" | null {
   if (statuses.includes("completed")) return "completed";
   if (statuses.includes("generating")) return "generating";
+  if (statuses.includes("skipped")) return "skipped";
   return null;
 }

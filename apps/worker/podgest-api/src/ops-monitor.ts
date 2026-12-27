@@ -9,6 +9,7 @@ import {
   buildOpsStartEmail,
   sendOpsOwnerEmail,
 } from "./ops-email";
+import { isNoNewEpisodesError } from "./digest-episodes";
 
 export interface OpsMonitorEnv {
   DB: D1Database;
@@ -17,7 +18,7 @@ export interface OpsMonitorEnv {
   GITHUB_TOKEN?: string;
 }
 
-export type IncidentKind = "user_key" | "product";
+export type IncidentKind = "user_key" | "product" | "skip";
 
 export interface OpsScanResult {
   scannedDigests: number;
@@ -395,6 +396,16 @@ export async function recordOpsFailure(
   }
 ): Promise<IncidentKind> {
   const seenAt = input.seenAt ?? new Date().toISOString();
+  if (isNoNewEpisodesError(input.error)) {
+    console.log(JSON.stringify({
+      message: "podgest_ops_skip",
+      source: input.source,
+      user_id: input.userId ?? null,
+      error: input.error.slice(0, 500),
+    }));
+    return "skip";
+  }
+
   const classified = classifyOpsError(input.error, input.providerHint);
   const fingerprint = `${classified.kind}:${fingerprintError(input.error)}`;
   console.error(JSON.stringify({
@@ -482,6 +493,7 @@ export async function runOpsMonitor(env: OpsMonitorEnv): Promise<OpsScanResult> 
   const seen = new Set<string>();
   for (const digest of failedDigests) {
     const error = digest.error_message ?? "digest failed";
+    if (isNoNewEpisodesError(error)) continue;
     const key = `${digest.user_id}:${fingerprintError(error)}`;
     if (seen.has(key)) continue;
     seen.add(key);
@@ -497,7 +509,7 @@ export async function runOpsMonitor(env: OpsMonitorEnv): Promise<OpsScanResult> 
       seenAt: digest.created_at,
     });
     if (kind === "user_key") result.userKeyIncidents += 1;
-    else result.productIncidents += 1;
+    else if (kind === "product") result.productIncidents += 1;
     const after = await one<{ agent_id: string | null; status: string }>(
       env.DB,
       `SELECT agent_id, status FROM ops_incidents WHERE fingerprint = ?`,
@@ -534,6 +546,7 @@ export async function runOpsMonitor(env: OpsMonitorEnv): Promise<OpsScanResult> 
     const userId = details.user_id ?? null;
     const rawError = row.error || details.final_error || details.error || `${row.step} failed`;
     const error = await resolveFailureError(env, rawError, userId);
+    if (isNoNewEpisodesError(error)) continue;
     const kind = classifyOpsError(error).kind;
     const fingerprint = `${kind}:${fingerprintError(error)}`;
     if (seen.has(fingerprint)) continue;
