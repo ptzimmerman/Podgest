@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { classifyOpsError, fingerprintError, isOpaqueFailure } from "../src/ops-monitor";
+import { isNoNewEpisodesError, NO_NEW_EPISODES_ERROR } from "../src/digest-episodes";
 
 describe("ops monitor classification", () => {
   it("treats an expired OpenAI key as a user-key incident", () => {
@@ -12,6 +13,10 @@ describe("ops monitor classification", () => {
   it("treats an unexpected worker exception as a product incident", () => {
     expect(classifyOpsError("Cannot read properties of undefined (reading 'clips')"))
       .toEqual({ kind: "product" });
+  });
+
+  it("recognizes the no-new-episodes queue error as an expected skip", () => {
+    expect(isNoNewEpisodesError(NO_NEW_EPISODES_ERROR)).toBe(true);
   });
 
   it("treats generic digest wrappers as opaque so the real key error can be recovered", () => {

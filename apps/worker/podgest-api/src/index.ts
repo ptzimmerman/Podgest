@@ -7,8 +7,17 @@ import { createAuth } from './auth';
 import {
   ELIGIBLE_DIGEST_PROFILES_SQL,
   MAX_WATCHDOG_REQUEUES_PER_DAY,
+  USABLE_DIGEST_STATUSES,
   usableDigestStatus,
 } from './digest-recovery';
+import {
+  DIGEST_LOOKBACK_HOURS,
+  coveredDigestCutoffDate,
+  digestLookbackHours,
+  episodeLookbackCutoffIso,
+  isNoNewEpisodesError,
+  selectEligibleDigestEpisodes,
+} from './digest-episodes';
 import { classifyApiKeyFailure } from './api-key-alerts';
 import { followUpDispatchedAgents, recordOpsFailure, runOpsMonitor } from './ops-monitor';
 import {
@@ -1392,7 +1401,7 @@ async function runDigestWatchdog(env: Env): Promise<void> {
        SELECT 1 FROM digests digest
        WHERE digest.user_id = eligible.id
          AND digest.digest_date = ?
-         AND digest.status IN ('generating', 'completed')
+         AND digest.status IN (${USABLE_DIGEST_STATUSES.map((status) => `'${status}'`).join(", ")})
      )
      AND (
        SELECT COUNT(*) FROM pipeline_logs logs
@@ -1432,7 +1441,7 @@ async function generateDigestForUser(
   ctx: ExecutionContext,  // CRITICAL: Need real ctx for waitUntil to work
   userId: string, 
   hoursBack: number
-): Promise<{ success: boolean; error?: string; digest_id?: string }> {
+): Promise<{ success: boolean; error?: string; digest_id?: string; skipped?: boolean; reason?: string }> {
   // Create a fake Request object to reuse handleGenerateDigest logic
   const fakeRequest = new Request("https://internal/api/generate-digest", {
     method: "POST",
@@ -1443,10 +1452,23 @@ async function generateDigestForUser(
   try {
     // Pass real ExecutionContext so waitUntil (used for TTS) actually works
     const response = await handleGenerateDigest(fakeRequest, env, ctx);
-    const data = await response.json() as { success?: boolean; error?: string; digest_id?: string };
+    const data = await response.json() as {
+      success?: boolean;
+      error?: string;
+      digest_id?: string;
+      skipped?: boolean;
+      reason?: string;
+    };
     
     if (response.ok && data.success !== false) {
-      return { success: true, digest_id: data.digest_id };
+      return {
+        success: true,
+        digest_id: data.digest_id,
+        skipped: data.skipped === true,
+        reason: data.reason,
+      };
+    } else if (isNoNewEpisodesError(data.error)) {
+      return { success: true, skipped: true, reason: "no_new_episodes", digest_id: data.digest_id };
     } else {
       return { success: false, error: data.error || `HTTP ${response.status}` };
     }
@@ -1526,7 +1548,7 @@ async function runScheduledDigest(env: Env, ctx: ExecutionContext, logger?: Pipe
       try {
         // Generate digest inline (avoids subrequest limits and self-call issues)
         // Pass ctx so waitUntil works for TTS trigger
-        const result = await generateDigestForUser(env, ctx, profile.id, 24);
+        const result = await generateDigestForUser(env, ctx, profile.id, DIGEST_LOOKBACK_HOURS);
         if (result.success) {
           generatedFor.push(profile.id);
           userDebug.action = "generated";
@@ -3157,8 +3179,19 @@ async function processUserDigest(
     today_date: today,
   });
   
-  const result = await generateDigestForUser(env, ctx, user_id, 24);
+  const result = await generateDigestForUser(env, ctx, user_id, DIGEST_LOOKBACK_HOURS);
   
+  if (result.success && result.skipped) {
+    console.log(`[Consumer-${user_id.slice(0,8)}] No new episodes to cover, skipping digest`);
+    await logPipelineEvent(env, user_id, 'digest_skipped', {
+      run_id,
+      reason: result.reason || 'no_new_episodes',
+      digest_id: result.digest_id,
+      today_date: today,
+    });
+    return;
+  }
+
   if (result.success) {
     console.log(`[Consumer-${user_id.slice(0,8)}] Digest generated successfully: ${result.digest_id}`);
     await logPipelineEvent(env, user_id, 'digest_published', {
@@ -3166,6 +3199,14 @@ async function processUserDigest(
       digest_id: result.digest_id,
       today_date: today,
     });
+  } else if (isNoNewEpisodesError(result.error)) {
+    console.log(`[Consumer-${user_id.slice(0,8)}] No new episodes to cover, skipping digest`);
+    await logPipelineEvent(env, user_id, 'digest_skipped', {
+      run_id,
+      reason: 'no_new_episodes',
+      today_date: today,
+    });
+    return;
   } else {
     console.error(`[Consumer-${user_id.slice(0,8)}] Digest generation failed: ${result.error}`);
     await logPipelineEvent(env, user_id, 'digest_generation_failed', {
@@ -4043,7 +4084,7 @@ async function handleScheduledDigest(env: Env): Promise<Response> {
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({
                 user_id: profile.id,
-                hours_back: 24,
+                hours_back: DIGEST_LOOKBACK_HOURS,
               }),
             }
           );
@@ -4090,6 +4131,52 @@ async function handleScheduledDigest(env: Env): Promise<Response> {
   }
 }
 
+async function recordSkippedDigest(
+  env: Env,
+  userId: string,
+  reason: string
+): Promise<string> {
+  const digestDate = new Date().toISOString().split("T")[0];
+  const existing = await one<{ id: string; status: string }>(
+    env.DB,
+    `SELECT id, status FROM digests WHERE user_id = ? AND digest_date = ?`,
+    userId,
+    digestDate
+  );
+  if (existing?.status === "completed" || existing?.status === "generating") {
+    return existing.id;
+  }
+
+  const digestId = existing?.id ?? crypto.randomUUID();
+  const completedAt = new Date().toISOString();
+  if (existing) {
+    await run(
+      env.DB,
+      `UPDATE digests
+       SET status = 'skipped', error_message = ?, episodes_included = '[]',
+           completed_at = ?, audio_url = NULL
+       WHERE id = ?`,
+      reason,
+      completedAt,
+      existing.id
+    );
+    return existing.id;
+  }
+
+  await run(
+    env.DB,
+    `INSERT INTO digests (id, user_id, digest_date, status, error_message, episodes_included, completed_at, created_at)
+     VALUES (?, ?, ?, 'skipped', ?, '[]', ?, ?)`,
+    digestId,
+    userId,
+    digestDate,
+    reason,
+    completedAt,
+    completedAt
+  );
+  return digestId;
+}
+
 async function handleGenerateDigest(request: Request, env: Env, ctx: ExecutionContext, authenticatedUserId?: string): Promise<Response> {
   let userId = "00000000-0000-0000-0000-000000000000";
   try {
@@ -4101,7 +4188,7 @@ async function handleGenerateDigest(request: Request, env: Env, ctx: ExecutionCo
     
     const forceGenerate = body.force === true;
     
-    const hoursBack = body.hours_back || 24;
+    const hoursBack = digestLookbackHours(body.hours_back);
     // A signed-in call uses the session user. The body value is only for
     // admin and internal callers, so one account cannot target another.
     userId = authenticatedUserId && authenticatedUserId !== "admin"
@@ -4159,7 +4246,7 @@ async function handleGenerateDigest(request: Request, env: Env, ctx: ExecutionCo
     }
     
     // 1. Get episodes already covered in THIS USER's recent digests (last 7 days) to avoid repeats
-    const weekAgo = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString().split('T')[0];
+    const weekAgo = coveredDigestCutoffDate();
     
     let alreadyCoveredEpisodes = new Set<string>();
     try {
@@ -4214,7 +4301,7 @@ async function handleGenerateDigest(request: Request, env: Env, ctx: ExecutionCo
     console.log(`[Digest] User has ${userSubscriptions.length} active subscriptions`);
     
     // 3. Fetch recent episodes ONLY from user's subscribed feeds
-    const cutoffDate = new Date(Date.now() - hoursBack * 60 * 60 * 1000).toISOString();
+    const cutoffDate = episodeLookbackCutoffIso(hoursBack);
     
     const feedUrlList = [...userFeedUrls];
     let episodes: Array<{
@@ -4241,15 +4328,17 @@ async function handleGenerateDigest(request: Request, env: Env, ctx: ExecutionCo
     
     // Filter out episodes already covered in recent digests (unless force=true)
     const originalCount = episodes.length;
-    if (!forceGenerate) {
-      episodes = episodes.filter(ep => !alreadyCoveredEpisodes.has(ep.id));
-    } else {
+    if (forceGenerate) {
       console.log(`[Digest] Force mode: skipping already-covered filter`);
     }
-    
-    // Filter out excluded content creators (e.g., Peter Zeihan)
-    const beforeExclusion = episodes.length;
-    episodes = episodes.filter(ep => !shouldExcludeEpisode(ep.title, ep.description || ""));
+    const uncoveredCount = forceGenerate
+      ? originalCount
+      : episodes.filter(ep => !alreadyCoveredEpisodes.has(ep.id)).length;
+    const beforeExclusion = uncoveredCount;
+    episodes = selectEligibleDigestEpisodes(episodes, alreadyCoveredEpisodes, {
+      force: forceGenerate,
+      exclude: shouldExcludeEpisode,
+    });
     const excludedCount = beforeExclusion - episodes.length;
     if (excludedCount > 0) {
       console.log(`[Digest] Excluded ${excludedCount} episodes from blocked sources`);
@@ -4258,11 +4347,17 @@ async function handleGenerateDigest(request: Request, env: Env, ctx: ExecutionCo
     console.log(`[Digest] ${originalCount} recent episodes, ${episodes.length} eligible for digest`);
     
     if (!episodes.length) {
-      return json({ 
-        error: "No new episodes to cover - all recent episodes were in previous digests",
+      const digestId = await recordSkippedDigest(env, userId, "no_new_episodes");
+      return json({
+        success: true,
+        skipped: true,
+        reason: "no_new_episodes",
+        digest_id: digestId,
+        message: "No new episodes to cover",
         hours_back: hoursBack,
-        already_covered: originalCount
-      }, 404);
+        recent_episodes: originalCount,
+        already_covered: originalCount - uncoveredCount,
+      });
     }
     
     // Sort episodes by priority weight (less frequent podcasts get higher priority)

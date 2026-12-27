@@ -115,6 +115,10 @@ export function Settings() {
           setGeneratingDigest(false)
           showToast('success', 'Digest generated successfully!')
           clearInterval(pollInterval)
+        } else if (digest.status === 'skipped') {
+          setGeneratingDigest(false)
+          showToast('success', 'No new episodes to cover today.')
+          clearInterval(pollInterval)
         } else if (digest.status === 'failed') {
           setGeneratingDigest(false)
           setLastDigestError(digest.error_message || 'Generation failed')
@@ -173,10 +177,16 @@ export function Settings() {
         }),
       })
       
-      const data = await res.json() as { digest_id?: string; error?: string }
+      const data = await res.json() as { digest_id?: string; error?: string; skipped?: boolean }
       
       if (!res.ok) {
         throw new Error(data.error || 'Failed to start digest generation')
+      }
+
+      if (data.skipped) {
+        setGeneratingDigest(false)
+        showToast('success', 'No new episodes to cover today.')
+        return
       }
       
       if (data.digest_id) {

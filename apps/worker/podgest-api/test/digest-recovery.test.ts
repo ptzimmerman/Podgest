@@ -10,7 +10,9 @@ describe("digest recovery policy", () => {
     expect(usableDigestStatus([])).toBeNull();
     expect(usableDigestStatus(["failed"])).toBeNull();
     expect(usableDigestStatus(["generating"])).toBe("generating");
+    expect(usableDigestStatus(["skipped"])).toBe("skipped");
     expect(usableDigestStatus(["failed", "completed"])).toBe("completed");
+    expect(usableDigestStatus(["failed", "skipped"])).toBe("skipped");
   });
 
   it("bounds watchdog retries", () => {
